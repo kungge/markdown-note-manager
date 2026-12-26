@@ -56,9 +56,14 @@ export async function getDocument(path: string): Promise<DocumentDetail> {
   return getJson(`/api/document?path=${encodeURIComponent(path)}`);
 }
 
-export async function searchDocuments(query: string, scope = ""): Promise<SearchHit[]> {
+export async function searchDocuments(
+  query: string,
+  filters: { scope?: string; modifiedAfter?: string; fileType?: string } = {},
+): Promise<SearchHit[]> {
   const params = new URLSearchParams({ q: query });
-  if (scope) params.set("scope", scope);
+  if (filters.scope) params.set("scope", filters.scope);
+  if (filters.modifiedAfter) params.set("modifiedAfter", filters.modifiedAfter);
+  if (filters.fileType) params.set("fileType", filters.fileType);
   const result = await getJson<{ results: SearchHit[] }>(`/api/search?${params}`);
   return result.results;
 }

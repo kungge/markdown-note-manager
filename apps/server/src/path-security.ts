@@ -15,11 +15,14 @@ export function normalizeRelativePath(value: string): string {
 }
 
 export function isHiddenPath(relativePath: string, hiddenPaths: string[]): boolean {
-  const normalized = normalizeRelativePath(relativePath);
-  const parentSegments = normalized.split("/").slice(0, -1);
+  return isHiddenPortablePath(normalizeRelativePath(relativePath), hiddenPaths);
+}
+
+export function isHiddenPortablePath(relativePath: string, hiddenPaths: string[]): boolean {
+  const parentSegments = relativePath.split("/").slice(0, -1);
   if (parentSegments.some((segment) => segment.startsWith("."))) return true;
   return hiddenPaths.some(
-    (hidden) => normalized === hidden || normalized.startsWith(`${hidden}/`),
+    (hidden) => relativePath === hidden || relativePath.startsWith(`${hidden}/`),
   );
 }
 

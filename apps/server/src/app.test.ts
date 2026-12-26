@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -179,6 +179,44 @@ describe("manual index rebuild endpoint", () => {
     });
     expect(response.statusCode).toBe(409);
     expect(response.json().message).toContain("正在扫描");
+    await app.close();
+  });
+});
+
+describe("search filters endpoint", () => {
+  it("combines directory, modification time, and file type filters without requiring a keyword", async () => {
+    const workspaceRoot = await mkdtemp(path.join(tmpdir(), "note-manager-search-filters-"));
+    temporaryDirectories.push(workspaceRoot);
+    await mkdir(path.join(workspaceRoot, "archive"));
+    await mkdir(path.join(workspaceRoot, "current"));
+    const oldPath = path.join(workspaceRoot, "archive", "old.md");
+    const recentPath = path.join(workspaceRoot, "current", "recent.md");
+    await writeFile(oldPath, "# 旧笔记");
+    await writeFile(recentPath, "# 新笔记");
+    await utimes(oldPath, new Date("2025-01-01T00:00:00.000Z"), new Date("2025-01-01T00:00:00.000Z"));
+    await utimes(recentPath, new Date("2026-06-01T00:00:00.000Z"), new Date("2026-06-01T00:00:00.000Z"));
+
+    const workspace = new WorkspaceRuntime(workspaceRoot, [], [], false);
+    const { app, ready } = await createApp(
+      { workspaceRoot, hiddenPaths: [], ignorePatterns: [], host: "127.0.0.1", port: 0 },
+      { workspace },
+    );
+    await ready;
+
+    const filtered = await app.inject({
+      method: "GET",
+      url: "/api/search?q=&scope=current&modifiedAfter=2026-01-01T00%3A00%3A00.000Z&fileType=.md",
+    });
+    expect(filtered.statusCode).toBe(200);
+    expect(filtered.json().results.map((document: { path: string }) => document.path)).toEqual([
+      "current/recent.md",
+    ]);
+
+    const invalidDate = await app.inject({
+      method: "GET",
+      url: "/api/search?q=note&modifiedAfter=not-a-date",
+    });
+    expect(invalidDate.statusCode).toBe(400);
     await app.close();
   });
 });

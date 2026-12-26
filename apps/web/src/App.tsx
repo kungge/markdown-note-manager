@@ -10,10 +10,18 @@ import { getDocument, getDocuments, getGitStatus, getWorkspace, rebuildIndex, se
 import { DocumentOutline } from "./DocumentOutline";
 import { ExportMenu } from "./ExportMenu";
 import { FolderTree } from "./FolderTree";
+import { GitStatusPanel } from "./GitStatusPanel";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { formatRelativeTime } from "./path-utils";
 import { buildDocumentUrl, headingFromLocation } from "./reading-utils";
 import { ScanStatusPanel } from "./ScanStatusPanel";
+import {
+  EMPTY_SEARCH_FILTERS,
+  modifiedAfterFor,
+  SearchFilterBar,
+  type SearchFilters,
+} from "./SearchFilterBar";
+import { SearchMatchText } from "./SearchMatchText";
 import { SourceView } from "./SourceView";
 import type {
   DocumentDetail,
@@ -24,6 +32,7 @@ import type {
   WorkspaceInfo,
 } from "./types";
 import { useArticleSearch } from "./useArticleSearch";
+import { vscodeUrl } from "./vscode";
 
 type Theme = "light" | "dark";
 
@@ -88,6 +97,9 @@ export default function App() {
   const [activeDocument, setActiveDocument] = useState<DocumentDetail | null>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>(EMPTY_SEARCH_FILTERS);
+  const [searchPanelOpen, setSearchPanelOpen] = useState(false);
+  const [searchPending, setSearchPending] = useState(false);
   const [git, setGit] = useState<GitStatusResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -107,6 +119,7 @@ export default function App() {
   const articleRootRef = useRef<HTMLDivElement>(null);
   const pendingHeadingRef = useRef("");
   const toastTimerRef = useRef<number | undefined>(undefined);
+  const gitRequestRef = useRef(0);
 
   const articleSearch = useArticleSearch(articleRootRef, articleQuery, activeDocument?.path ?? "");
 
@@ -123,17 +136,22 @@ export default function App() {
 
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
+  const refreshGitStatus = useCallback(async () => {
+    const request = ++gitRequestRef.current;
+    const nextGit = await getGitStatus();
+    if (request === gitRequestRef.current) setGit(nextGit);
+  }, []);
+
   const loadOverview = useCallback(async () => {
-    const [nextWorkspace, nextDocuments, nextGit] = await Promise.all([
+    const [nextWorkspace, nextDocuments] = await Promise.all([
       getWorkspace(),
       getDocuments(),
-      getGitStatus(),
+      refreshGitStatus(),
     ]);
     setWorkspace(nextWorkspace);
     setDocuments(nextDocuments);
-    setGit(nextGit);
     return nextDocuments;
-  }, []);
+  }, [refreshGitStatus]);
 
   const openDocument = useCallback(async (path: string, options: OpenDocumentOptions = {}) => {
     try {
@@ -187,6 +205,8 @@ export default function App() {
       setActiveDocument(null);
       setQuery("");
       setResults([]);
+      setSearchFilters(EMPTY_SEARCH_FILTERS);
+      setSearchPanelOpen(false);
       const items = await loadOverview();
       const first = items[0];
       if (first) await openDocument(first.path, { replaceUrl: true });
@@ -241,18 +261,41 @@ export default function App() {
     }
   }, [activeDocument?.path, scrollToHeading]);
 
+  const activeSearchFilterCount = Number(Boolean(searchFilters.scope))
+    + Number(Boolean(searchFilters.modifiedWithin))
+    + Number(Boolean(searchFilters.fileType));
+  const hasSearchCriteria = Boolean(query.trim()) || activeSearchFilterCount > 0;
+  const searchRequestFilters = useMemo(() => ({
+    scope: searchFilters.scope,
+    modifiedAfter: modifiedAfterFor(searchFilters.modifiedWithin),
+    fileType: searchFilters.fileType,
+  }), [searchFilters.fileType, searchFilters.modifiedWithin, searchFilters.scope]);
+
   useEffect(() => {
+    let canceled = false;
     const timeout = window.setTimeout(() => {
-      if (!query.trim()) {
+      if (!hasSearchCriteria) {
         setResults([]);
+        setSearchPending(false);
         return;
       }
-      searchDocuments(query).then(setResults).catch((reason) => {
-        setError(reason instanceof Error ? reason.message : "搜索失败");
-      });
+      setSearchPending(true);
+      searchDocuments(query, searchRequestFilters)
+        .then((nextResults) => {
+          if (!canceled) setResults(nextResults);
+        })
+        .catch((reason) => {
+          if (!canceled) setError(reason instanceof Error ? reason.message : "搜索失败");
+        })
+        .finally(() => {
+          if (!canceled) setSearchPending(false);
+        });
     }, 180);
-    return () => window.clearTimeout(timeout);
-  }, [query]);
+    return () => {
+      canceled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [hasSearchCriteria, query, searchRequestFilters]);
 
   useEffect(() => {
     const source = new EventSource("/api/events");
@@ -290,14 +333,14 @@ export default function App() {
         if (activeDocument && items.some((item) => item.path === activeDocument.path)) {
           await openDocument(activeDocument.path, { updateUrl: false });
         }
-        if (query.trim()) setResults(await searchDocuments(query));
+        if (hasSearchCriteria) setResults(await searchDocuments(query, searchRequestFilters));
       }, 200);
     });
     return () => {
       window.clearTimeout(refreshTimer);
       source.close();
     };
-  }, [activeDocument?.path, loadOverview, openDocument, query]);
+  }, [activeDocument?.path, hasSearchCriteria, loadOverview, openDocument, query, searchRequestFilters]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -333,10 +376,8 @@ export default function App() {
     setActiveHeading(current);
   }, [activeDocument, sourceMode]);
 
-  const resultDocuments = useMemo(() => (query.trim() ? results : []), [query, results]);
-  const gitLabel = !git?.available
-    ? "Git 不可用"
-    : `${git.branch ?? "detached"}${git.files.length ? ` · ${git.files.length} 项变更` : " · 已同步"}`;
+  const resultDocuments = useMemo(() => (hasSearchCriteria ? results : []), [hasSearchCriteria, results]);
+  const documentPaths = useMemo(() => new Set(documents.map((document) => document.path)), [documents]);
 
   const copyDocumentLink = useCallback(async () => {
     if (!activeDocument) return;
@@ -373,16 +414,46 @@ export default function App() {
         </button>
         <label className="search-box">
           <span>⌕</span>
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索全部笔记…" aria-label="搜索笔记" />
+          <input
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              if (event.target.value) setSearchPanelOpen(true);
+            }}
+            onFocus={() => {
+              if (hasSearchCriteria) setSearchPanelOpen(true);
+            }}
+            placeholder="搜索全部笔记…"
+            aria-label="搜索笔记"
+          />
           {query && <button onClick={() => setQuery("")} aria-label="清空搜索">×</button>}
+          <button
+            type="button"
+            className={`search-filter-toggle ${searchPanelOpen || activeSearchFilterCount ? "active" : ""}`}
+            onClick={(event) => {
+              event.preventDefault();
+              setSearchPanelOpen((value) => !value);
+            }}
+            aria-expanded={searchPanelOpen}
+            aria-label="搜索筛选"
+          >
+            筛选{activeSearchFilterCount > 0 && <span>{activeSearchFilterCount}</span>}
+          </button>
         </label>
         <button className="theme-toggle" onClick={() => setTheme((value) => value === "dark" ? "light" : "dark")} aria-label={theme === "dark" ? "切换到浅色模式" : "切换到暗色模式"} title={theme === "dark" ? "切换到浅色模式" : "切换到暗色模式"}>{theme === "dark" ? "☀" : "☾"}</button>
-        <div className={`git-pill ${git?.files.length ? "dirty" : ""}`} title={git?.message ?? "只读 Git 状态"}><span>⑂</span>{gitLabel}</div>
+        <GitStatusPanel status={git} documentPaths={documentPaths} onOpenDocument={openDocument} onRefresh={refreshGitStatus} />
       </header>
 
       <aside className="sidebar">
-        <div className="sidebar-heading"><span>文件</span><span className="count-badge">{documents.length}</span></div>
-        <FolderTree documents={documents} activePath={activeDocument?.path ?? ""} onOpen={(path) => void openDocument(path)} />
+        <div className="sidebar-heading">
+          <span>文件 <span className="count-badge">{documents.length}</span></span>
+          {workspace.root && (
+            <a className="sidebar-vscode" href={vscodeUrl(workspace.root, "", true)} aria-label="在 VS Code 中打开工作区">
+              <span aria-hidden="true">↗</span> VS Code
+            </a>
+          )}
+        </div>
+        <FolderTree documents={documents} activePath={activeDocument?.path ?? ""} onOpen={openDocument} workspaceRoot={workspace.root} />
         <ScanStatusPanel
           scan={workspace.scan}
           canRebuild={workspace.configured}
@@ -391,15 +462,41 @@ export default function App() {
         />
       </aside>
 
-      <section className={`result-panel ${query.trim() ? "visible" : ""}`}>
-        <div className="panel-heading"><strong>搜索结果</strong><span>{resultDocuments.length}{results.length === 100 ? "+" : ""}</span></div>
+      <section className={`result-panel ${searchPanelOpen ? "visible" : ""}`}>
+        <div className="panel-heading">
+          <strong>搜索结果</strong>
+          <div className="panel-heading-actions">
+            <span>{searchPending ? "搜索中…" : `${resultDocuments.length}${results.length === 100 ? "+" : ""}`}</span>
+            <button type="button" onClick={() => setSearchPanelOpen(false)} aria-label="关闭搜索结果">×</button>
+          </div>
+        </div>
+        <SearchFilterBar
+          documents={documents}
+          filters={searchFilters}
+          onChange={(nextFilters) => {
+            setSearchFilters(nextFilters);
+            setSearchPanelOpen(true);
+          }}
+          onReset={() => setSearchFilters(EMPTY_SEARCH_FILTERS)}
+        />
         <div className="result-list">
           {resultDocuments.map((result) => (
-            <button key={result.path} onClick={() => { void openDocument(result.path); setQuery(""); }}>
-              <strong>{result.title}</strong><small>{result.path}</small><p>{result.snippet}</p>
+            <button key={result.path} onClick={() => {
+              void openDocument(result.path);
+              setQuery("");
+              setSearchPanelOpen(false);
+            }}>
+              <strong><SearchMatchText text={result.title} matches={result.matches?.title} /></strong>
+              <small><SearchMatchText text={result.path} matches={result.matches?.path} /></small>
+              <p><SearchMatchText text={result.snippet} matches={result.matches?.snippet} /></p>
             </button>
           ))}
-          {!resultDocuments.length && <div className="empty-state">没有找到匹配的笔记</div>}
+          {!searchPending && !hasSearchCriteria && (
+            <div className="empty-state">输入关键词或设置筛选条件</div>
+          )}
+          {!searchPending && hasSearchCriteria && !resultDocuments.length && (
+            <div className="empty-state">没有找到匹配的笔记</div>
+          )}
         </div>
       </section>
 
@@ -428,7 +525,12 @@ export default function App() {
               <div className="document-actions" data-search-ignore>
                 <button onClick={() => { setSourceMode(false); setArticleSearchOpen(true); }} title="文内查找（Ctrl/Cmd+F）">⌕ <span>文内查找</span></button>
                 <button className={sourceMode ? "active" : ""} onClick={() => { setSourceMode((value) => !value); setArticleSearchOpen(false); setArticleQuery(""); }} title="查看源 Markdown">&lt;/&gt; <span>{sourceMode ? "阅读视图" : "查看源码"}</span></button>
-                <button onClick={() => void copyDocumentLink()} title="复制文章链接">⧉ <span>复制链接</span></button>
+                <button className="copy-document-link" onClick={() => void copyDocumentLink()} title="复制文章链接">⧉ <span>复制链接</span></button>
+                {workspace.root && (
+                  <a className="document-vscode" href={vscodeUrl(workspace.root, activeDocument.path)} aria-label="在 VS Code 中打开当前笔记" title="在 VS Code 中打开当前笔记">
+                    <span aria-hidden="true">↗</span> VS Code
+                  </a>
+                )}
                 <ExportMenu
                   document={activeDocument}
                   getArticle={() => articleRootRef.current?.querySelector<HTMLElement>(".markdown-body") ?? null}

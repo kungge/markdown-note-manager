@@ -150,11 +150,22 @@ export async function createApp(config: AppConfig, dependencies?: AppDependencie
     }
   });
 
-  app.get<{ Querystring: { q?: string; scope?: string } }>("/api/search", async (request) => ({
-    results: workspace.snapshot().configured
-      ? workspace.getIndex().search(request.query.q ?? "", request.query.scope ?? "")
-      : [],
-  }));
+  app.get<{
+    Querystring: { q?: string; scope?: string; modifiedAfter?: string; fileType?: string };
+  }>("/api/search", async (request, reply) => {
+    if (request.query.modifiedAfter && Number.isNaN(Date.parse(request.query.modifiedAfter))) {
+      return reply.code(400).send({ message: "Invalid modifiedAfter date." });
+    }
+    return {
+      results: workspace.snapshot().configured
+        ? workspace.getIndex().search(request.query.q ?? "", {
+            scope: request.query.scope,
+            modifiedAfter: request.query.modifiedAfter,
+            fileType: request.query.fileType,
+          })
+        : [],
+    };
+  });
 
   app.get<{ Querystring: { path?: string } }>("/api/asset", async (request, reply) => {
     try {
@@ -210,7 +221,8 @@ export async function createApp(config: AppConfig, dependencies?: AppDependencie
     }
   });
 
-  app.get("/api/git/status", async () => {
+  app.get("/api/git/status", async (_request, reply) => {
+    reply.header("cache-control", "no-store");
     if (!workspace.snapshot().configured) {
       return { available: false, branch: null, files: [], message: "请先选择工作区。" };
     }

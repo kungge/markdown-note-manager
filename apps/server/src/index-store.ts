@@ -9,6 +9,7 @@ import type {
   ScanSkipReason,
   ScanStatus,
   SearchHit,
+  SearchMatch,
 } from "./types.js";
 
 const DEFAULT_IGNORED_DIRECTORIES = new Set([
@@ -30,6 +31,7 @@ function hasIgnoredDirectory(relativePath: string, isDirectory: boolean): boolea
 }
 
 const MAX_REPORTED_ISSUES = 100;
+const SNIPPET_TRAILING_CONTEXT = 110;
 
 export function createIdleScanStatus(): ScanStatus {
   return {
@@ -69,26 +71,66 @@ function summary(document: IndexedDocument): DocumentSummary {
   return rest;
 }
 
-function countOccurrences(value: string, query: string): number {
-  if (!query) return 0;
-  let count = 0;
-  let offset = 0;
-  while ((offset = value.indexOf(query, offset)) !== -1) {
-    count += 1;
-    offset += query.length;
+function findMatches(text: string, query: string, forSnippet = false): SearchMatch[] {
+  const matches: SearchMatch[] = [];
+  if (!query) return matches;
+
+  const normalized = text.toLowerCase();
+  let start = normalized.indexOf(query);
+  if (start === -1) return matches;
+
+  // A lowercase expansion such as İ → i + combining dot changes string offsets.
+  let offsets: number[] | undefined;
+  if (normalized.length !== text.length) {
+    offsets = [];
+    let offset = 0;
+    for (const character of text) {
+      const width = character.toLowerCase().length;
+      for (let index = 0; index < width; index += 1) offsets.push(offset);
+      offset += character.length;
+    }
+    offsets.push(text.length);
   }
-  return count;
+
+  while (start !== -1) {
+    const end = start + query.length;
+    const originalStart = offsets?.[start] ?? start;
+    const lastCharacter = offsets?.[end - 1];
+    const originalEnd = lastCharacter === undefined
+      ? end
+      : lastCharacter + String.fromCodePoint(text.codePointAt(lastCharacter)!).length;
+    // Body ranking caps at 20 hits. Past that, keep only matches visible in the excerpt.
+    if (forSnippet && matches.length >= 20 && originalEnd > matches[0].end + SNIPPET_TRAILING_CONTEXT) break;
+    const previous = matches.at(-1);
+    if (previous && originalStart < previous.end) previous.end = originalEnd;
+    else matches.push({ start: originalStart, end: originalEnd });
+    start = normalized.indexOf(query, end);
+  }
+  return matches;
 }
 
-function createSnippet(body: string, query: string): string {
-  const normalizedBody = body.toLocaleLowerCase();
-  const index = normalizedBody.indexOf(query);
-  const compact = body.replace(/\s+/g, " ").trim();
-  if (index === -1) return compact.slice(0, 180);
+function createSnippet(body: string, bodyMatches: SearchMatch[]) {
+  const firstMatch = bodyMatches[0];
+  if (!firstMatch) {
+    return { snippet: body.replace(/\s+/g, " ").trim().slice(0, 180), matches: [] };
+  }
 
-  const start = Math.max(0, index - 70);
-  const end = Math.min(body.length, index + query.length + 110);
-  return `${start > 0 ? "…" : ""}${body.slice(start, end).replace(/\s+/g, " ")}${end < body.length ? "…" : ""}`;
+  const start = Math.max(0, firstMatch.start - 70);
+  const end = Math.min(body.length, firstMatch.end + SNIPPET_TRAILING_CONTEXT);
+  let snippet = start > 0 ? "…" : "";
+  let offset = start;
+  const matches: SearchMatch[] = [];
+  for (const match of bodyMatches) {
+    if (match.end > end) break;
+    snippet += body.slice(offset, match.start).replace(/\s+/g, " ");
+    const matchStart = snippet.length;
+    snippet += body.slice(match.start, match.end).replace(/\s+/g, " ");
+    matches.push({ start: matchStart, end: snippet.length });
+    offset = match.end;
+  }
+  snippet += body.slice(offset, end).replace(/\s+/g, " ");
+  if (end < body.length) snippet += "…";
+  return { snippet, matches };
 }
 
 export class DocumentIndex {
@@ -237,23 +279,30 @@ export class DocumentIndex {
     return this.documents.get(relativePath);
   }
 
-  search(rawQuery: string, rawScope = ""): SearchHit[] {
-    const query = rawQuery.trim().toLocaleLowerCase();
-    const scope = rawScope.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-    if (!query) return [];
+  search(
+    rawQuery: string,
+    filters: { scope?: string; modifiedAfter?: string; fileType?: string } = {},
+  ): SearchHit[] {
+    const query = rawQuery.trim().toLowerCase();
+    const scope = (filters.scope ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+    const fileType = (filters.fileType ?? "").trim().toLocaleLowerCase();
+    const normalizedFileType = fileType && !fileType.startsWith(".") ? `.${fileType}` : fileType;
+    const modifiedAfter = filters.modifiedAfter ? Date.parse(filters.modifiedAfter) : null;
+    if (!query && !scope && !normalizedFileType && modifiedAfter === null) return [];
+    if (modifiedAfter !== null && Number.isNaN(modifiedAfter)) return [];
 
     return [...this.documents.values()]
       .filter((document) => !scope || document.path === scope || document.path.startsWith(`${scope}/`))
+      .filter((document) => !normalizedFileType || path.posix.extname(document.path).toLocaleLowerCase() === normalizedFileType)
+      .filter((document) => modifiedAfter === null || Date.parse(document.modifiedAt) >= modifiedAfter)
       .map((document) => {
-        const title = document.title.toLocaleLowerCase();
-        const documentPath = document.path.toLocaleLowerCase();
-        const body = document.body.toLocaleLowerCase();
-        const score =
-          countOccurrences(title, query) * 30 +
-          countOccurrences(documentPath, query) * 12 +
-          Math.min(countOccurrences(body, query), 20) * 2;
-        if (score === 0) return null;
-        return { ...summary(document), score, snippet: createSnippet(document.body, query) };
+        const titleMatches = findMatches(document.title, query);
+        const pathMatches = findMatches(document.path, query);
+        const bodyMatches = findMatches(document.body, query, true);
+        const score = titleMatches.length * 30 + pathMatches.length * 12 + Math.min(bodyMatches.length, 20) * 2;
+        if (query && score === 0) return null;
+        const { snippet, matches } = createSnippet(document.body, bodyMatches);
+        return { ...summary(document), score, snippet, matches: { title: titleMatches, path: pathMatches, snippet: matches } };
       })
       .filter((hit): hit is SearchHit => hit !== null)
       .sort((left, right) => right.score - left.score || right.modifiedAt.localeCompare(left.modifiedAt))

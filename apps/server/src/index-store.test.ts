@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,6 +12,44 @@ afterEach(async () => {
 });
 
 describe("DocumentIndex", () => {
+  it("returns highlight ranges in the original title, path, and displayed excerpt", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "note-manager-search-matches-"));
+    createdDirectories.push(root);
+    await writeFile(
+      path.join(root, "Java[1].md"),
+      `---\ntitle: "İ Java[1]"\n---\n${"前文 ".repeat(70)}\n\nJAVA[1]  和  Java[1]\n结尾`,
+    );
+    const index = new DocumentIndex(root, []);
+    await index.rebuild();
+
+    const [hit] = index.search("  java[1]  ");
+    expect(hit.title.slice(hit.matches.title[0].start, hit.matches.title[0].end)).toBe("Java[1]");
+    expect(hit.path.slice(hit.matches.path[0].start, hit.matches.path[0].end)).toBe("Java[1]");
+    expect(hit.snippet.startsWith("…")).toBe(true);
+    expect(hit.matches.snippet.map(({ start, end }) => hit.snippet.slice(start, end))).toEqual([
+      "JAVA[1]",
+      "Java[1]",
+    ]);
+    expect(hit.snippet).toContain("JAVA[1] 和 Java[1]");
+    expect(index.search("", { fileType: ".md" })[0]?.matches).toEqual({
+      title: [], path: [], snippet: [],
+    });
+  });
+
+  it("maps a body match containing line breaks to the compact excerpt", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "note-manager-search-whitespace-"));
+    createdDirectories.push(root);
+    await writeFile(path.join(root, "note.md"), "# 无关标题\n甲\n  乙");
+    const index = new DocumentIndex(root, []);
+    await index.rebuild();
+
+    const [hit] = index.search("甲\n  乙");
+    const [{ start, end }] = hit.matches.snippet;
+    expect(hit.snippet.slice(start, end)).toBe("甲 乙");
+    expect(hit.matches.title).toEqual([]);
+    expect(hit.matches.path).toEqual([]);
+  });
+
   it("indexes Chinese content and skips hidden directories", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "note-manager-test-"));
     createdDirectories.push(root);
@@ -77,5 +115,31 @@ describe("DocumentIndex", () => {
     expect(report.skippedByReason["configured-ignore"]).toBe(1);
     expect(index.isIgnored("nested/private.md", false)).toBe(true);
     expect(index.isIgnored("nested/visible.md", false)).toBe(false);
+  });
+
+  it("filters search results by directory, modification time, and file type", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "note-manager-filter-test-"));
+    createdDirectories.push(root);
+    await mkdir(path.join(root, "archive"));
+    await mkdir(path.join(root, "current"));
+    const archivedPath = path.join(root, "archive", "old.md");
+    const currentPath = path.join(root, "current", "recent.md");
+    await writeFile(archivedPath, "# 历史记录\n共同关键词");
+    await writeFile(currentPath, "# 最新记录\n共同关键词");
+    await utimes(archivedPath, new Date("2025-01-01T00:00:00.000Z"), new Date("2025-01-01T00:00:00.000Z"));
+    await utimes(currentPath, new Date("2026-06-01T00:00:00.000Z"), new Date("2026-06-01T00:00:00.000Z"));
+
+    const index = new DocumentIndex(root, []);
+    await index.rebuild();
+
+    expect(index.search("共同关键词", { scope: "current" }).map((document) => document.path)).toEqual([
+      "current/recent.md",
+    ]);
+    expect(index.search("共同关键词", { modifiedAfter: "2026-01-01T00:00:00.000Z" })[0]?.path).toBe(
+      "current/recent.md",
+    );
+    expect(index.search("共同关键词", { fileType: "md" })).toHaveLength(2);
+    expect(index.search("共同关键词", { fileType: ".markdown" })).toHaveLength(0);
+    expect(index.search("", { scope: "archive", fileType: ".md" })[0]?.path).toBe("archive/old.md");
   });
 });

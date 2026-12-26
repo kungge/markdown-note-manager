@@ -20,15 +20,28 @@ export interface DocumentDetail extends DocumentSummary {
   frontMatter: Record<string, unknown>;
 }
 
+export interface SearchMatch {
+  start: number;
+  end: number;
+}
+
 export interface SearchHit extends DocumentSummary {
   score: number;
   snippet: string;
+  matches?: Record<"title" | "path" | "snippet", SearchMatch[]>;
+}
+
+export interface GitFileStatus {
+  path: string;
+  originalPath?: string;
+  indexStatus: string;
+  workTreeStatus: string;
 }
 
 export interface GitStatusResult {
   available: boolean;
   branch: string | null;
-  files: Array<{ path: string; indexStatus: string; workTreeStatus: string }>;
+  files: GitFileStatus[];
   message?: string;
 }
 
